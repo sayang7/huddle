@@ -10,7 +10,7 @@
     "seed": "tsx scripts/seed.ts",
     "worker": "tsx scripts/worker.ts",
     "evolve": "tsx scripts/evolve.ts",
-    "local-agent": "tsx scripts/local-agent.ts"
+    "loadtest": "tsx scripts/loadtest.ts"
   },
   "dependencies": {
     "dotenv": "^18.0.7",
