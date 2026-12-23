@@ -10,7 +10,7 @@ function pct(sorted: number[], p: number) {
 }
 
 export async function GET(req: Request) {
-  const limit = Math.min(200, Number(new URL(req.url).searchParams.get("limit") ?? 50));
+  const limit = Math.min(200, Math.max(1, Number(new URL(req.url).searchParams.get("limit")) || 50));
   const db = await getDb();
   const traces = await db.collection("traces").find().sort({ at: -1 }).limit(limit).toArray();
   const ok = traces.filter(t => t.status === "ok");

@@ -16,17 +16,20 @@ export interface LlmResult {
   completionTokens?: number;
 }
 
-const TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 45000);
+const TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 30000); // per attempt
+// Total time budget across all attempts. Must stay under the Vercel function limit
+// (maxDuration = 60s in the tick route) so a slow LLM fails cleanly instead of being killed.
+const BUDGET_MS = Number(process.env.LLM_BUDGET_MS ?? 50000);
 const MAX_ATTEMPTS = 3;
 
-async function callLlm(system: string, user: string): Promise<Response> {
+async function callLlm(system: string, user: string, timeoutMs: number): Promise<Response> {
   const baseUrl = (process.env.LLM_BASE_URL ?? "").replace(/\/$/, "");
   const apiKey = process.env.LLM_API_KEY ?? "";
   const model = process.env.LLM_MODEL ?? "";
 
   return fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
@@ -70,7 +73,7 @@ export async function llmDetailed(system: string, user: string): Promise<LlmResu
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
-      const res = await callLlm(system, user);
+      const res = await callLlm(system, user, Math.min(TIMEOUT_MS, BUDGET_MS - (Date.now() - started)));
       if (!res.ok) {
         lastErr = `HTTP ${res.status} — ${(await res.text()).slice(0, 300)}`;
         // 4xx other than 429 won't get better by retrying
@@ -98,7 +101,12 @@ export async function llmDetailed(system: string, user: string): Promise<LlmResu
     } catch (e) {
       lastErr = e instanceof Error ? e.message : String(e); // timeout / network
     }
-    if (attempt < MAX_ATTEMPTS) await sleep(backoff(attempt));
+    if (attempt < MAX_ATTEMPTS) {
+      const wait = backoff(attempt);
+      // not enough budget left for a pause plus a meaningful retry: give up now
+      if (Date.now() - started + wait > BUDGET_MS - 5000) break;
+      await sleep(wait);
+    }
   }
 
   // Throwing (never posting a blank card) lets the worker release the card for a retry

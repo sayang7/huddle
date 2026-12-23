@@ -20,7 +20,8 @@ const WORKERS = Number(process.env.WORKERS ?? 8);
 const TAGS = ["medical", "security", "supplies", "logistics", "morale", "substitute"];
 
 async function main() {
-  if (process.env.MONGODB_DB === "huddle") throw new Error("Refusing to run against the live 'huddle' database.");
+  // dropDatabase() runs below, so only ever allow clearly-named throwaway databases
+  if (!/^huddle_/.test(process.env.MONGODB_DB ?? "")) throw new Error("MONGODB_DB must start with 'huddle_' (e.g. huddle_loadtest). Refusing to run.");
   const db = await getDb();
   await db.dropDatabase();
 
