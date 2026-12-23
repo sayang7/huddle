@@ -4,7 +4,8 @@
 // Processes one idle card per call to stay within serverless timeout limits.
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
-import { llm } from "@/lib/llm";
+import { llmDetailed } from "@/lib/llm";
+import { writeTrace, hashText } from "@/lib/trace";
 import { Db, Document, ObjectId } from "mongodb";
 
 export const dynamic = "force-dynamic";
@@ -152,28 +153,25 @@ export async function POST() {
     .map(a => a.trigger["fullDocument.tag"])
     .filter((t): t is string => typeof t === "string");
 
-  const doc = await db.collection<CardDoc>("cards").findOne({
-    status: "idle",
-    tag: { $in: agentTags },
-    author: { $nin: Array.from(agentNameSet) },
-  });
-
+  // Claim one idle card atomically (find + lock in a single operation) so concurrent
+  // workers each get a different card instead of racing for the same one.
+  const doc = await db.collection<CardDoc>("cards").findOneAndUpdate(
+    { status: "idle", tag: { $in: agentTags }, author: { $nin: Array.from(agentNameSet) } },
+    { $set: { status: "working" } },
+    { sort: { createdAt: 1 }, returnDocument: "after" }
+  );
   if (!doc) return NextResponse.json({ ok: true, processed: 0 });
 
-  // Find the matching agent
   const agent = agents.find(a => a.trigger["fullDocument.tag"] === doc.tag);
-  if (!agent) return NextResponse.json({ ok: true, processed: 0 });
-
-  // Atomic lock
-  const locked = await db.collection("cards").findOneAndUpdate(
-    { _id: doc._id, status: "idle" },
-    { $set: { status: "working" } }
-  );
-  if (!locked) return NextResponse.json({ ok: true, processed: 0 });
+  if (!agent) {
+    await db.collection("cards").updateOne({ _id: doc._id }, { $set: { status: "idle" } });
+    return NextResponse.json({ ok: true, processed: 0 });
+  }
 
   try {
     const context = await buildContext(db, doc);
-    const result = await llm(agent.instructions, `Title: ${doc.title}\n\n${doc.body ?? ""}${context}`);
+    const llmRes = await llmDetailed(agent.instructions, `Title: ${doc.title}\n\n${doc.body ?? ""}${context}`);
+    const result = llmRes.text;
     const now = new Date();
 
     await db.collection("cards").insertOne({
@@ -187,10 +185,25 @@ export async function POST() {
     });
     await postProcess(db, doc, agent, result);
 
+    // Decision trace (best-effort; never affects the reply)
+    const acted = await db.collection("pendingActions").find({ cardId: doc._id }).toArray().catch(() => []);
+    await writeTrace(db, {
+      at: now, agent: agent.name, cardId: String(doc._id), cardTitle: doc.title, tag: doc.tag,
+      context: context.trim(), instructionsHash: hashText(agent.instructions), reply: result,
+      actions: acted.map(a => `${a.type}: ${a.description}`),
+      model: llmRes.model, latencyMs: llmRes.latencyMs, attempts: llmRes.attempts,
+      promptTokens: llmRes.promptTokens, completionTokens: llmRes.completionTokens, status: "ok",
+    });
+
     return NextResponse.json({ ok: true, processed: 1, agent: agent.name, card: doc.title.slice(0, 60) });
   } catch (err) {
     await db.collection("cards").updateOne({ _id: doc._id }, { $set: { status: "idle" } }).catch(() => {});
     const msg = err instanceof Error ? err.message : String(err);
+    await writeTrace(db, {
+      at: new Date(), agent: agent.name, cardId: String(doc._id), cardTitle: doc.title, tag: doc.tag,
+      context: "", instructionsHash: hashText(agent.instructions), reply: "", actions: [],
+      model: process.env.LLM_MODEL ?? "", latencyMs: 0, attempts: 0, status: "error", error: msg,
+    });
     return NextResponse.json({ ok: false, error: msg }, { status: 500 });
   }
 }

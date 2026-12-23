@@ -1,0 +1,12 @@
+.page { max-width: 880px; margin: 0 auto; padding: 32px 20px 80px; font-family: system-ui, sans-serif; color: #1a1a1a; }
+.title { font-size: 28px; margin: 0 0 4px; }
+.muted { color: #666; font-size: 14px; }
+.stats { display: flex; gap: 12px; flex-wrap: wrap; margin: 20px 0; }
+.stat { border: 1px solid #ddd; border-radius: 10px; padding: 10px 16px; min-width: 110px; }
+.stat b { display: block; font-size: 22px; }
+.trace { border: 1px solid #ddd; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+.head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: #666; }
+.err { border-color: #e5484d; }
+.label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: #888; margin-top: 10px; }
+.text { white-space: pre-wrap; font-size: 14px; margin: 2px 0 0; }
+.chip { display: inline-block; background: #f0f0f0; border-radius: 6px; padding: 1px 8px; font-size: 12px; margin-right: 6px; }
