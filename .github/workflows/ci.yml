@@ -1,0 +1,43 @@
+# Automated reviewer: every PR must type-check, build, and pass the exactly-once load test.
+# Uses a throwaway Mongo container and a mock LLM, so it needs no secrets and never touches
+# the real database or LLM.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mongo:
+        image: mongo:7
+        ports: ["27017:27017"]
+    env:
+      MONGODB_URI: mongodb://localhost:27017
+      MONGODB_DB: huddle_loadtest
+      LLM_MOCK: "1"
+      LLM_BASE_URL: http://localhost
+      LLM_API_KEY: ci
+      LLM_MODEL: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Type-check
+        run: npx tsc --noEmit
+      - name: "Lint (informational - master already has known lint errors)"
+        run: npm run lint
+        continue-on-error: true
+      - name: Build
+        # The Next.js 16.4.0 security banner can fail the first build and pass on retry.
+        # Remove the retry after upgrading Next.js.
+        run: npm run build || npm run build
+      - name: "Load test (exactly-once under concurrent workers)"
+        run: CARDS=100 WORKERS=8 npm run loadtest
