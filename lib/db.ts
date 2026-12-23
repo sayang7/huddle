@@ -21,7 +21,8 @@ export async function getDb(): Promise<Db> {
     globalThis._huddleClient = new MongoClient(uri);
     await globalThis._huddleClient.connect();
   }
-  return globalThis._huddleClient.db("huddle");
+  // MONGODB_DB lets tests / load tests use an isolated database; defaults to "huddle"
+  return globalThis._huddleClient.db(process.env.MONGODB_DB || "huddle");
 }
 
 export async function closeDb(): Promise<void> {
