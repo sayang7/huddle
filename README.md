@@ -21,9 +21,13 @@
 - [Try it yourself](#-try-it-yourself)
 - [Self-improving agents (evolve)](#-self-improving-agents-evolve)
 - [Architecture & tech stack](#-architecture--tech-stack)
+- [How a decision is made, and how to audit it](#-how-a-decision-is-made-and-how-to-audit-it)
+- [Reliability & testing](#-reliability--testing)
+- [Production readiness: what's solved, what isn't](#-production-readiness-whats-solved-what-isnt)
 - [Run it locally](#-run-it-locally)
 - [Prize tracks](#-prize-tracks)
 - [Challenges & what we learned](#-challenges--what-we-learned)
+- [Post-hackathon hardening](#-post-hackathon-hardening)
 - [What's next](#-whats-next)
 - [Team](#-team)
 
@@ -88,7 +92,7 @@ One agent per tag, each modeled on a THON committee. Every reply follows the sam
 
 ## 🧪 Try it yourself
 
-Open the [live board](https://huddle-q8ea.vercel.app/) in **two browser windows** with two different names, then post these. On the hosted version, agents can take up to a minute to answer. Pick the tag button first.
+Open the [live board](https://huddle-q8ea.vercel.app/) in **two browser windows** with two different names, then post these. Pick the tag button first. On the hosted version an agent starts as soon as the card is posted and usually answers within seconds (it depends on the LLM).
 
 | Tag | Post this | Who answers |
 |---|---|---|
@@ -163,8 +167,8 @@ flowchart LR
 ```
 
 - **Frontend:** Next.js (App Router) + TypeScript, plain CSS, Framer Motion. The board polls `/api/state` every second: no websockets, no auth.
-- **Database:** MongoDB Atlas, database `huddle`. Collections: `cards`, `agents`, `tests`, `feed`, `dancers`, `events`.
-- **Reactive agents:** locally, `scripts/worker.ts` opens one change stream per agent; on the Vercel deployment, a cron job calls `/api/worker/tick` every minute to process new cards. An agent's trigger is literally a MongoDB filter, e.g. `{ "operationType": "insert", "fullDocument.tag": "security" }`. An atomic `findOneAndUpdate` lock means each card gets exactly one agent. Agents only *add* cards, and the worker skips cards written by agents, so agents never trigger themselves.
+- **Database:** MongoDB Atlas, database `huddle`. Collections: `cards`, `agents`, `tests`, `feed`, `dancers`, `events`, plus `contacts`, `itinerary`, `pendingActions`, `notifications`, `chat`, `captains` and `traces` (one document per agent decision).
+- **Reactive agents:** locally, `scripts/worker.ts` opens one change stream per agent; on the Vercel deployment, posting a card starts `/api/worker/tick` right after the response (Next.js `after()`), with a once-a-day cron as a fallback for cards left idle (Vercel's free plan only allows daily crons). An agent's trigger is literally a MongoDB filter, e.g. `{ "operationType": "insert", "fullDocument.tag": "security" }`. An atomic `findOneAndUpdate` claim (find and lock in one operation) means each card gets exactly one agent, even with many workers. Agents only *add* cards, and the worker skips cards written by agents, so agents never trigger themselves.
 - **LLM:** `lib/llm.ts` is the only place LLM calls happen. It talks to Luminal's OpenAI-compatible API (DeepSeek V4.1 Flash).
 - **Self-improvement:** `scripts/evolve.ts`, scored against the `tests` collection (`train` / `heldout`).
 - **Data:** `template.json` holds the agents, starter cards, dancer roster and tests. `npm run seed` loads it.
@@ -181,19 +185,84 @@ app/
   api/cards/[id]/claim      "I'm on it"
   api/agents/generate       spawn an agent from one sentence
   api/events                schedule / calendar
-  api/worker/tick           Vercel cron: processes new cards
+  api/worker/tick           processes one idle card per call (card post + daily cron)
+  api/traces, traces/       decision traces: API and page
+  api/actions               captain approves or dismisses an agent's drafted message
 lib/
   db.ts                     getDb() for the "huddle" database
-  llm.ts                    the only LLM entry point (Luminal)
+  llm.ts                    the only LLM entry point (timeout, retries, mock mode)
+  trace.ts                  writes one trace per agent decision
 scripts/
   worker.ts                 change streams → agents
   evolve.ts                 self-improvement loop
   seed.ts                   loads template.json
+  loadtest.ts               N cards x W workers, checks exactly-once
+  e2e.ts                    whole-workflow test against the real app
+.github/workflows/ci.yml    type-check, build, e2e, load test on every PR
 template.json               agents, starter cards, dancers, tests
 evolve-results.json         latest evolve run (read by /evolve)
 ```
 
 </details>
+
+## 🔍 How a decision is made, and how to audit it
+
+Every agent reply goes through the same path, and every step either succeeds or fails safely.
+
+```mermaid
+flowchart LR
+    P["Card posted"] --> K["Atomic claim: idle to working"]
+    K --> X["Add facts from the database"]
+    X --> L["LLM call: timeout, retries, time budget"]
+    L -->|"ok"| R["Reply card + feed + queued actions"]
+    L -->|"fails"| F["Card released to idle"]
+    R --> A["Captain approves before anything is sent"]
+    R --> T[("traces")]
+    F --> T
+```
+
+- **The agent only drafts.** A reply that contains `Send: '...'` becomes a *pending action*. Nothing happens until a captain approves it, and approving twice is rejected. (Approval records the message as a notification; real SMS or Slack delivery is on the roadmap.)
+- **Every decision leaves a trace.** The [`/traces`](https://huddle-q8ea.vercel.app/traces) page answers "why did the agent do that?" for any reply: the card, the facts the agent was given from the database, the reply, the actions it caused, latency, attempts, token counts, the model, and a hash of the prompt version that produced it. Failures are traced too, with the error.
+- **Traces already paid off.** They exposed an LLM key that was being rejected (HTTP 401), which left new cards silently unanswered while the board still looked healthy (see [Production readiness](#-production-readiness-whats-solved-what-isnt)).
+
+## ✅ Reliability & testing
+
+| What is checked | How | Where it runs |
+|---|---|---|
+| Whole workflow: post a card, agent claims and replies, trace recorded, drafted message queued (not sent), approve sends exactly one notification, roster swap, manual claim (second claim gets 409), no reply loops, LLM failure releases the card | `npm run e2e` starts the real built app against a throwaway database with a mock LLM (10 checks) | CI on every PR |
+| Exactly-once under concurrency | `npm run loadtest` pushes N cards through the real tick handler with 8 concurrent workers; checks no card is answered twice and none is lost. Passed with 60 and 100 cards (0 duplicates, 0 lost) | CI on every PR |
+| LLM failures | Per-attempt timeout, up to 3 attempts with exponential backoff and jitter, a total time budget under the serverless limit, and an empty reply is treated as a failure (never posted) | the e2e failure step covers release-and-trace; the retry loop itself is not unit-tested yet |
+| Types and build | `tsc --noEmit`, `next build` | CI on every PR |
+| Secrets | GitGuardian scan on every PR; `.env.local` is git-ignored, `.env.local.example` holds placeholders only | PR checks |
+
+The tests need no API key and never touch the real database: the scripts refuse to run unless the database name starts with `huddle_`.
+
+## 📏 Production readiness: what's solved, what isn't
+
+An honest read of where this stands. It was built in a day for a hackathon, then hardened.
+
+**Solved and verified**
+- Exactly-once processing with multiple workers (atomic claim, tested).
+- Agents never act on their own: drafted messages wait for a human.
+- LLM outages and slow calls fail cleanly: the card is released, the error is traced, nothing blank is posted.
+- Every decision is explainable after the fact (traces).
+- Deploys on Vercel's free plan, tested end to end in CI.
+
+**Known limits (not hidden)**
+- **No auth.** Anyone with the link can read and post. `/api/state` and `/traces` expose the sample roster and phone numbers. Fine for a demo with fake data; not for real volunteers.
+- **One card per tick.** A burst of cards is processed one agent run at a time per trigger. Posting a card starts a run, but `after()` is best-effort and the fallback cron is daily.
+- **A dead LLM key is silent to users.** Cards just stay idle. Traces show the failure, but nothing alerts anyone yet.
+- **Cards can be stranded.** If a serverless function is killed mid-reply, its card stays `working` until someone resets it (there is no reaper yet). A side-effect failure after the reply is posted could cause a duplicate reply.
+- **Board polls every second.** Fine for one room; wasteful for many.
+- **Small eval sets.** The evolve results use a handful of tests and a single run per measurement. Prompts were tuned on one model.
+
+**What would change at real scale**
+1. A real job queue (a leased, retried jobs collection or a managed queue) instead of one-card-per-tick, with a reaper for stuck `working` cards.
+2. Shard by event/room so each event has its own queue and database partition.
+3. Auth and roles, and no public roster endpoints.
+4. Server-sent events or websockets instead of polling.
+5. Rate limiting and a circuit breaker around the LLM, plus an alert when the failure rate rises (the traces already hold the data).
+6. Gate prompt changes on the eval suite, and run evolve with larger tests and multiple runs.
 
 ## 🚀 Run it locally
 
@@ -216,8 +285,12 @@ npm run dev                           # open http://localhost:3000
 | `LLM_BASE_URL` | Luminal's OpenAI-compatible endpoint |
 | `LLM_API_KEY` | Your Luminal key |
 | `LLM_MODEL` | The DeepSeek model name on Luminal |
+| `MONGODB_DB` | *Optional.* Use a different database (tests use `huddle_*`). Defaults to `huddle`. |
+| `LLM_MOCK` | *Optional.* `1` runs agents with a fake LLM: no key, no cost (used by tests and CI). |
 
-To improve an agent, run `npm run evolve -- Alex` and open `/evolve`.
+The LLM client speaks the OpenAI chat-completions format, so any compatible provider works by changing the three `LLM_*` values.
+
+To improve an agent, run `npm run evolve -- Alex` and open `/evolve`. To check the whole workflow without any API key: `npm run build && npm run e2e`.
 
 > ⚠️ Run **one** worker. Two workers on the same database answer every card twice. Running `seed` after `evolve` resets the evolved prompt to whatever is in `template.json`.
 
@@ -242,6 +315,17 @@ To improve an agent, run `npm run evolve -- Alex` and open `/evolve`.
 - **Rate limits.** Luminal returned 429s at around 16 parallel calls, and evolve was firing 24. We capped it at 4 and added a short pause before retrying.
 - **Four workers, one card.** Teammates were running workers on different laptops, so every card got answered several times. Lesson: one worker, plus an atomic lock.
 - **Three people, one `template.json`.** Parallel edits and a re-seed from an old local copy wiped agents mid-afternoon. Pull before you seed.
+
+## 🛠️ Post-hackathon hardening
+
+After the hackathon, Tejasv ([@TJA0308](https://github.com/TJA0308)) took the project from demo to something testable, without changing the data model or the demo flow:
+
+- [#14](https://github.com/sayang7/huddle/pull/14): decision traces and the `/traces` page, a hardened LLM client (timeouts, backoff, mock mode), an atomic card claim, the load test, and the first CI.
+- [#15](https://github.com/sayang7/huddle/pull/15): Next.js 16.4 to 16.5 and a MongoDB driver patch (`npm audit`: 3 vulnerabilities to 0).
+- [#16](https://github.com/sayang7/huddle/pull/16): fixed Vercel deployments, which had started failing because the free plan rejects an every-minute cron. Agents are now triggered when a card is posted.
+- [#17](https://github.com/sayang7/huddle/pull/17): the end-to-end workflow test, run in CI with no API key.
+
+The core change (#14) went through an independent read-only review before merging, which caught a real bug (LLM retries could outlast the serverless time limit and strand a card).
 
 ## 🔭 What's next
 
