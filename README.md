@@ -126,6 +126,8 @@ Then:
 | **Held-out tests (never seen)** | 1 / 6 | **4 / 6** |
 | **Fresh tests written after the run** (12 cases × 2 runs) | 2 / 24 | **24 / 24** |
 
+<p align="center"><img src="docs/img/evolve.png" alt="The /evolve page: held-out tests 1/6 to 4/6, train score per round, and the evolved prompt" width="640"></p>
+
 <details>
 <summary><b>Round by round</b></summary>
 
