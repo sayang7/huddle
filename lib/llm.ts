@@ -55,8 +55,12 @@ const backoff = (attempt: number) => 1000 * 2 ** (attempt - 1) + Math.random() *
 async function mockLlm(user: string): Promise<LlmResult> {
   const delay = Number(process.env.LLM_MOCK_DELAY_MS ?? 50);
   await sleep(delay);
+  // test hook: lets tests exercise the failure path (card must be released, error traced)
+  if (user.includes("[mock-fail]")) throw new Error("mock LLM failure");
+  // committee-style reply so side effects that parse "Send: '...'" are exercised too
+  const title = user.replace(/^Title:\s*/, "").split("\n")[0].slice(0, 40);
   return {
-    text: `[mock] Handled: ${user.slice(0, 60)}`,
+    text: `URGENT — Jordan, backup Sam — Send: 'Jordan, please handle: ${title}'`,
     model: "mock",
     latencyMs: delay,
     attempts: 1,
