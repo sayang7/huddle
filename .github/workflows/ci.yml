@@ -36,8 +36,8 @@ jobs:
         run: npm run lint
         continue-on-error: true
       - name: Build
-        # The Next.js 16.4.0 security banner can fail the first build and pass on retry.
-        # Remove the retry after upgrading Next.js.
-        run: npm run build || npm run build
+        run: npm run build
+      - name: "End-to-end workflow (post card -> agent -> trace -> approval -> roster swap -> failure handling)"
+        run: npm run e2e
       - name: "Load test (exactly-once under concurrent workers)"
         run: CARDS=100 WORKERS=8 npm run loadtest

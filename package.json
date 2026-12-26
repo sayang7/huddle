@@ -10,6 +10,7 @@
     "seed": "tsx scripts/seed.ts",
     "worker": "tsx scripts/worker.ts",
     "evolve": "tsx scripts/evolve.ts",
+    "e2e": "tsx scripts/e2e.ts",
     "loadtest": "tsx scripts/loadtest.ts"
   },
   "dependencies": {
